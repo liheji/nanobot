@@ -2,7 +2,7 @@ FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim
 
 # Install dependencies
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends ca-certificates curl wget git bubblewrap openssh-client libmagic1 cron supervisor && \
+    apt-get install -y --no-install-recommends ca-certificates curl wget git bubblewrap openssh-client libmagic1 && \
     rm -rf /var/lib/apt/lists/*
 
 # Install Node.js 24
@@ -37,14 +37,8 @@ RUN for channel in $(printf '%s' "$NANOBOT_CHANNELS" | tr ',' ' '); do \
 # Config directory for root
 RUN mkdir -p /root/.nanobot
 
-COPY supervisor/ /etc/supervisor/conf.d/
-COPY cron.d/nanobot-sync /etc/cron.d/nanobot-sync
-COPY cron.d/nanobot-cron-sync.sh /usr/local/bin/nanobot-cron-sync
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
-RUN sed -i 's/\r$//' /usr/local/bin/entrypoint.sh /usr/local/bin/nanobot-cron-sync && \
-    chmod 0755 /usr/local/bin/entrypoint.sh /usr/local/bin/nanobot-cron-sync && \
-    chown root:root /etc/cron.d/nanobot-sync && \
-    chmod 0644 /etc/cron.d/nanobot-sync
+RUN sed -i 's/\r$//' /usr/local/bin/entrypoint.sh && chmod +x /usr/local/bin/entrypoint.sh
 
 # Set apt-get source
 RUN test -f /etc/apt/sources.list.d/debian.sources && \
@@ -62,15 +56,15 @@ ENV UV_DEFAULT_INDEX=https://mirrors.aliyun.com/pypi/simple/
 RUN npm config set registry https://registry.npmmirror.com && \
     pnpm config set registry https://registry.npmmirror.com
 
-# Run the gateway and its managed services as root.
+# Run the gateway as root.
 USER root
 ENV HOME=/root
 ENV XDG_CONFIG_HOME="/root/.nanobot/.config"
-# Ensure crash output reaches Render logs (app output is otherwise swallowed on
-# non-graceful exit).
+# Send Python output and crash traces to the container logs.
 ENV PYTHONUNBUFFERED=1 PYTHONFAULTHANDLER=1
 
 # Gateway health endpoint and optional WebUI/WebSocket channel ports
 EXPOSE 18790 8765
 
 ENTRYPOINT ["entrypoint.sh"]
+CMD ["gateway"]

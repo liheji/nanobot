@@ -1,12 +1,27 @@
 #!/bin/sh
-dir="$HOME/.nanobot"
-
-# Running as root — ensure the data dir exists and is writable.
-if [ "$(id -u)" = "0" ]; then
-    mkdir -p "$dir" 2>/dev/null || echo "[entrypoint] warning: mkdir $dir failed"
+if [ "$1" != "gateway" ]; then
+    exec nanobot "$@"
 fi
 
-/usr/local/bin/nanobot-cron-sync || echo "[entrypoint] warning: initial cron sync failed" >&2
+dir="$HOME/.nanobot"
+config="$dir/config.json"
+
+# The CLI validates explicit config paths and can show help before setup.
+if [ ! -f "$config" ]; then
+    for argument in "$@"; do
+        case "$argument" in
+            --config|--config=*|-c*|--help|-h) exec nanobot "$@" ;;
+        esac
+    done
+    cat >&2 <<EOF
+[entrypoint] Gateway startup requires $config.
+Run the setup wizard with the same image and data volume, for example:
+  docker run --rm -it -v nanobot-data:$dir IMAGE onboard --wizard
+Replace IMAGE and nanobot-data with your gateway image and volume or host directory.
+Save your configuration in the wizard, then start the gateway again.
+EOF
+    exit 1
+fi
 
 # CLI Apps survive on the persistent volume (installed.json, skills), but the
 # installed binaries do not: pip installs land in /app/.venv and npm -g / uv
@@ -44,13 +59,6 @@ for name in names:
     except Exception as exc:
         print(f"[entrypoint] CLI apps restore: {name} failed: {exc}", file=sys.stderr)
 PYEOF
-else
-    echo "[entrypoint] no cli-apps/installed.json — no CLI apps to restore"
 fi
 
-config="$dir/config.json"
-if [ ! -f "$config" ]; then
-    python -m nanobot.cli.docker_bootstrap "$config" || exit 1
-fi
-
-exec /usr/bin/supervisord -n -c /etc/supervisor/supervisord.conf
+exec nanobot "$@"

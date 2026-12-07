@@ -1,6 +1,0 @@
-SHELL=/bin/sh
-PATH=/app/.venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-HOME=/root
-MAILTO=""
-
-* * * * * root /usr/local/bin/nanobot-cron-sync >/proc/1/fd/1 2>&1
