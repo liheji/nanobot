@@ -35,13 +35,15 @@ def _make_loop(workspace: Path) -> AgentLoop:
 
 
 def _turn_context(loop: AgentLoop, msg: InboundMessage) -> TurnContext:
+    session_key = f"{msg.channel}:{msg.chat_id}"
     return TurnContext(
         msg=msg,
-        session_key=f"{msg.channel}:{msg.chat_id}",
+        session=loop.sessions.get_or_create(session_key),
+        session_key=session_key,
         turn_id="turn-1",
         runtime=loop.llm_runtime(),
         kind=TurnKind.USER,
-        delivery=loop.turn_delivery_factory.create(msg, f"{msg.channel}:{msg.chat_id}"),
+        delivery=loop.turn_delivery_factory.create(msg, session_key),
     )
 
 
@@ -79,6 +81,22 @@ async def test_document_attachment_is_referenced_and_read_on_demand(
 
     assert "1| name,value" in result
     assert "2| nanobot,1" in result
+
+
+def test_svg_attachment_is_referenced_as_text_not_image(tmp_path: Path) -> None:
+    svg_path = tmp_path / "diagram.svg"
+    svg_path.write_text('<svg xmlns="http://www.w3.org/2000/svg"><circle r="4"/></svg>', encoding="utf-8")
+
+    content, images = reference_non_image_attachments("check this icon", [str(svg_path)])
+
+    assert content == f"check this icon\n\n[Attachment: {svg_path}]"
+    assert images == []
+
+    from nanobot.agent.context import ContextBuilder
+
+    builder = ContextBuilder(tmp_path)
+    built = builder.build_user_content("check this icon", [str(svg_path)])
+    assert built == "check this icon"
 
 
 @pytest.mark.asyncio
