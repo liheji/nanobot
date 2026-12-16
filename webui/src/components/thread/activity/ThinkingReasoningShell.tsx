@@ -14,6 +14,7 @@ import {
 } from "react";
 import { ChevronRight } from "@/icons";
 
+import { RollingNumber } from "@/components/ui/motion-primitives";
 import { cn } from "@/lib/utils";
 import { DiffViewportContext } from "./DiffViewportContext";
 import { TrajectoryMiniGraph } from "./TrajectoryMiniGraph";
@@ -23,6 +24,7 @@ export type ThinkingReasoningStatus = "active" | "done" | "stopped" | "error";
 
 export interface ThinkingReasoningHeaderSnapshot {
   label: string;
+  elapsed?: { text: string; ms: number };
   accessibleLabel?: string;
   summary?: ReactNode;
 }
@@ -409,30 +411,32 @@ const ThinkingReasoningHeaderTrigger = memo(function ThinkingReasoningHeaderTrig
   const resolvedLabel = resolvedHeader ? resolvedHeader.label : (label ?? "");
   const resolvedAccessibleLabel = resolvedHeader ? resolvedHeader.accessibleLabel : accessibleLabel;
   const resolvedSummary = resolvedHeader ? resolvedHeader.summary : summary;
+  const elapsed = resolvedHeader?.elapsed;
 
   const headerClassName = cn(
     "group/activity-trigger touch-target inline-flex h-7 min-w-0 max-w-full items-center gap-2 rounded-compact px-1.5",
     compactPreview && "col-start-1 row-start-1",
   );
-  const labelClassName = "min-w-0 overflow-clip text-ellipsis whitespace-nowrap text-[12.5px] font-medium leading-4 tracking-[-0.005em] tabular-nums";
+  const labelTone = cn(
+    "transition-colors duration-150",
+    status === "error"
+      ? "text-destructive/85"
+      : status === "stopped"
+        ? "text-[var(--traj-stopped)]"
+        : expanded && !active
+          ? "text-foreground/80 group-hover/activity-trigger:text-foreground"
+          : "text-muted-foreground group-hover/activity-trigger:text-foreground",
+  );
 
   const headerLabel = (
-    <span
-      data-sheen-text={active ? resolvedLabel : undefined}
-      className={cn(
-        labelClassName,
-        "transition-colors duration-150",
-        status === "error"
-          ? "text-destructive/85"
-          : status === "stopped"
-            ? "text-[var(--traj-stopped)]"
-            : expanded
-              ? "text-foreground/80 group-hover/activity-trigger:text-foreground"
-              : "text-muted-foreground group-hover/activity-trigger:text-foreground",
-        active && "streaming-text-sheen",
-      )}
-    >
-      {resolvedLabel}
+    <span className="min-w-0 overflow-clip text-ellipsis whitespace-nowrap text-[12.5px] font-medium leading-4 tracking-[-0.005em] tabular-nums">
+      <span
+        data-sheen-text={active ? resolvedLabel : undefined}
+        className={cn("inline-block max-w-full truncate align-bottom", labelTone, active && "streaming-text-sheen")}
+      >
+        {resolvedLabel}
+      </span>
+      {elapsed && <> <RollingNumber className={labelTone} value={elapsed.text} numericValue={elapsed.ms} /></>}
     </span>
   );
 
@@ -464,7 +468,7 @@ const ThinkingReasoningHeaderTrigger = memo(function ThinkingReasoningHeaderTrig
     </>
   );
 
-  const resolvedAriaLabel = resolvedAccessibleLabel ?? resolvedLabel;
+  const resolvedAriaLabel = resolvedAccessibleLabel ?? (elapsed ? `${resolvedLabel} ${elapsed.text}` : resolvedLabel);
 
   if (hasDetails) {
     return (

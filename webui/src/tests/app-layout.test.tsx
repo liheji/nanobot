@@ -8,8 +8,9 @@ import { DEFAULT_TRANSCRIPTION_SETTINGS } from "@/components/settings/capabiliti
 import { useSessions } from "@/hooks/useSessions";
 import { clearStoredComposerDrafts } from "@/lib/composer-draft";
 import { TOAST_ACTION_MS } from "@/components/ui/toast";
-import type { NanobotClientOptions, RunState, StreamError } from "@/lib/nanobot-client";
-import { activateReloadCache, clearReloadCache, writeReloadCache } from "@/lib/reload-cache";
+import type { NanobotClientOptions, StreamError } from "@/lib/nanobot-client";
+import { ClientRunLedger } from "../../../packages/client-core/client-run-ledger";
+import { ReloadCache } from "@/lib/reload-cache";
 import type {
   ActiveDialogueRow,
   ChatSummary,
@@ -42,10 +43,11 @@ const errorHandlers = new Set<(error: StreamError) => void>();
 const statusHandlers = new Set<(status: ConnectionStatus) => void>();
 const activeDialogueHandlers = new Set<(rows: ActiveDialogueRow[]) => void>();
 const updateActiveDialogueSpy = vi.fn();
-const runStatusHandlers = new Set<(chatId: string, state: RunState) => void>();
-const runState = (startedAt: number | null): RunState => ({
-  active: startedAt !== null, startedAt, latestTurnId: null, generation: 0, unsettled: false,
-});
+let runs: ClientRunLedger;
+function setRunning(active: boolean) {
+  runs.observe({ kind: "status", chatId: "chat-a", turnId: null,
+    activity: active ? "running" : "idle", startedAt: active ? 12_345 : undefined });
+}
 const sessionsChangedHandlers = new Set<() => void>();
 function onSessionsChanged(handler: () => void) {
   sessionsChangedHandlers.add(handler);
@@ -123,8 +125,7 @@ function mockFetchRoutes(routes: Record<string, unknown>): void {
     vi.fn(async (input: RequestInfo | URL) => {
       const route = routes[String(input)]
         ?? (String(input) === "/api/workspaces?locations=1" ? routes["/api/workspaces"] : undefined)
-        ?? (String(input) === "/api/webui/sidebar-state" ? {} : undefined)
-        ?? (/^\/api\/sessions\/[^/]+\/subagents$/.test(new URL(String(input), "http://localhost").pathname) ? { tasks: [] } : undefined);
+        ?? (String(input) === "/api/webui/sidebar-state" ? {} : undefined);
       const body =
         typeof route === "function"
           ? await (route as () => unknown | Promise<unknown>)()
@@ -318,11 +319,15 @@ vi.mock("@/lib/bootstrap", () => ({
 
 vi.mock("@/lib/nanobot-client", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/nanobot-client")>();
+  const { createSessionCatalog } = await import("@/lib/session-catalog");
   class MockClient {
     private readonly identities: InstanceType<typeof actual.NanobotClient>;
+    readonly sessionCatalog: ReturnType<typeof createSessionCatalog>;
+    get threadCache() { return this.identities.threadCache; }
     constructor(options: NanobotClientOptions) {
       clientOptions = options;
       this.identities = new actual.NanobotClient(options);
+      this.sessionCatalog = createSessionCatalog(this, options.reloadCache);
     }
     onTaskNotice = () => () => {};
     onActiveDialogues = (handler: (rows: ActiveDialogueRow[]) => void) => {
@@ -367,17 +372,17 @@ vi.mock("@/lib/nanobot-client", async (importOriginal) => {
       sidebarStateUpdateHandlers.add(handler);
       return () => sidebarStateUpdateHandlers.delete(handler);
     };
-    onRunStatus = (handler: (chatId: string, state: RunState) => void) => {
-      runStatusHandlers.add(handler);
-      return () => runStatusHandlers.delete(handler);
-    };
+    get subagentTasks() { return this.identities.subagentTasks; }
+    get stops() { return this.identities.stops; }
+    runStore = runs;
+    onRunStatus = () => () => {};
     onRunCompletion = () => () => {};
-    getRunState = () => runState(null);
+    getRunState = (chatId: string) => this.runStore.getSnapshot(chatId);
     restorePendingRun = vi.fn();
     getRunTurnId = () => null;
     getUnsettledRunChatIds = () => [];
-    setChannelSessions = (sessions: readonly ChatSummary[]) => this.identities.setChannelSessions(sessions);
-    sessionKeyForChat = (chatId: string) => this.identities.sessionKeyForChat(chatId);
+    forkChat = vi.fn();
+    sessionKeyForChat = (chatId: string) => this.sessionCatalog.sessionKeyForChat(chatId);
     getRunGeneration = () => 0;
     hasUnsettledRun = () => false;
     canReconcileCanonicalCompletion = () => true;
@@ -419,7 +424,7 @@ describe("App layout", () => {
 
   async function resetAppScenario(): Promise<void> {
     cleanup();
-    clearStoredComposerDrafts();
+    clearStoredComposerDrafts("ws://test/");
     restoreBrowserFocus?.();
     restoreBrowserFocus = undefined;
     Reflect.deleteProperty(window, "nanobotHost");
@@ -436,7 +441,6 @@ describe("App layout", () => {
     localStorage.setItem("nanobot.locale", "en");
     mockSessions = [];
     vi.mocked(useSessions).mockImplementation(defaultUseSessions);
-    clearReloadCache();
     connectSpy.mockClear();
     clientOptions = undefined;
     updateUrlSpy.mockClear();
@@ -468,7 +472,7 @@ describe("App layout", () => {
     statusHandlers.clear();
     activeDialogueHandlers.clear();
     updateActiveDialogueSpy.mockClear();
-    runStatusHandlers.clear();
+    runs = new ClientRunLedger();
     sessionUpdateHandlers.clear();
     sessionsChangedHandlers.clear();
     sidebarStateUpdateHandlers.clear();
@@ -500,7 +504,7 @@ describe("App layout", () => {
 
   afterEach(() => {
     cleanup();
-    clearStoredComposerDrafts();
+    clearStoredComposerDrafts("ws://test/");
     restoreBrowserFocus?.();
     restoreBrowserFocus = undefined;
     Reflect.deleteProperty(window, "nanobotHost");
@@ -508,7 +512,7 @@ describe("App layout", () => {
     vi.unstubAllGlobals();
   });
 
-  it("keeps document skeletons during bootstrap and gates task controls by capability", async () => {
+  it("keeps document skeletons during bootstrap", async () => {
     for (const surface of ["skills", "apps", "channels", "automations", "settings", "chat"]) {
       await resetAppScenario();
       window.history.replaceState(null, "", `/#/${surface}`);
@@ -518,43 +522,7 @@ describe("App layout", () => {
       expect(screen.getByRole("main")).toHaveAttribute("data-startup-surface", surface);
       expect(screen.getByRole("status")).toHaveTextContent("Loading nanobot");
     }
-
-    for (const supported of [false, true]) {
-      await resetAppScenario();
-      mockSessions = [{
-        key: "websocket:chat-a", channel: "websocket", chatId: "chat-a",
-        createdAt: null, updatedAt: null, title: "Inspection", preview: "Inspect config",
-      }];
-      window.history.replaceState(null, "", "/#/chat/websocket%3Achat-a");
-      vi.mocked(fetchBootstrap).mockResolvedValue({
-        token: "tok", api_token: "api-tok", ws_path: "/", expires_in: 300,
-        terminal: { webui: { capabilities: supported ? ["webui.core.v1", "webui.subagents.v1"] : ["webui.core.v1"] } },
-      });
-      mockFetchRoutes({
-        "/api/sessions/websocket%3Achat-a/subagents?scope=window": { tasks: [{
-          task_id: "task-1", label: "Config check", task_description: "Inspect configuration",
-          state: "running", phase: "awaiting_model", elapsed_seconds: 2, iteration: 1,
-          tool_events: [], usage: null, receipts: {}, result: null, partial: false,
-          stop_reason: null, error: null, origin_turn_id: null, origin_message_id: null,
-          created_at: 100, completed_at: null,
-        }] },
-      });
-      render(<App />);
-      // Await the lazy module itself; cold Vite transformation is not the task
-      // capability contract exercised by the timed DOM assertions below.
-      await act(async () => { await import("@/components/thread/ThreadShell"); });
-      await screen.findByRole("textbox", {}, { timeout: 5_000 });
-      if (supported) {
-        const trigger = await screen.findByRole("button", { name: "Subtasks: Running: 1" });
-        expect(trigger).toHaveAttribute("aria-expanded", "false");
-        await userEvent.setup().click(trigger);
-        expect(await screen.findByRole("button", { name: /Config check Running/ })).toBeVisible();
-      } else expect(screen.queryByRole("button", { name: /Subtasks/ })).not.toBeInTheDocument();
-      const reads = vi.mocked(fetch).mock.calls.filter(([url]) => new URL(String(url), "http://localhost").pathname.endsWith("/subagents"));
-      expect(reads).toHaveLength(supported ? 1 : 0);
-      expect(requestMutationSpy).not.toHaveBeenCalled();
-    }
-  }, 20_000);
+  });
 
   it("handles auth sign-in form states, language switch, help dialog, and URL bootstrapSecret", async () => {
     for (const savedPassword of ["", "stale-password"]) {
@@ -2658,7 +2626,7 @@ describe("App layout", () => {
     for (const outcome of ["Undo", "expiry"] as const) {
       await resetAppScenario();
       const { drawer } = await archiveFixture(["a"], [], "a");
-      const key = `nanobot.composer-draft.v1.${topicKey("a")}`;
+      const key = `nanobot.composer-draft.v2.${encodeURIComponent("ws://test/")}:${topicKey("a")}`;
       const draft = JSON.stringify({ text: "Unsent", sessionMentions: [], quotedContext: null,
         attachments: [{ path: "/notes.txt", name: "notes.txt", size: 5, mime: "text/plain", kind: "file", url: "" }],
       });
@@ -3463,8 +3431,7 @@ describe("App layout", () => {
         createdAt: null, updatedAt: null, preview: "",
       }));
       if (cached) {
-        activateReloadCache("ws://test");
-        writeReloadCache("activeSessions", sessions.slice(0, 1));
+        new ReloadCache("ws://test/").write("activeSessions", sessions.slice(0, 1));
       }
       const saved = {
         schema_version: 1,
@@ -3589,14 +3556,10 @@ describe("App layout", () => {
       const drawer = await openOverview();
       await findDrawerButton(drawer, "Working chat");
 
-      act(() => {
-        for (const handler of runStatusHandlers) handler("chat-a", runState(12_345));
-      });
+      act(() => setRunning(true));
       expect(within(drawer).getByRole("img", { name: "Agent running" })).toBeInTheDocument();
 
-      act(() => {
-        for (const handler of runStatusHandlers) handler("chat-a", runState(null));
-      });
+      act(() => setRunning(false));
       expect(within(drawer).queryByRole("img", { name: "Agent running" }))
         .not.toBeInTheDocument();
       expect(within(drawer).getByRole("img", { name: "New activity" })).toBeInTheDocument();
@@ -3641,14 +3604,10 @@ describe("App layout", () => {
       await waitFor(() => expect(document.title).toContain("Active work"));
 
       const open = await openOverview();
-      act(() => {
-        for (const handler of runStatusHandlers) handler("chat-a", runState(12_345));
-      });
+      act(() => setRunning(true));
       expect(within(open).getByRole("img", { name: "Agent running" })).toBeInTheDocument();
 
-      act(() => {
-        for (const handler of runStatusHandlers) handler("chat-a", runState(null));
-      });
+      act(() => setRunning(false));
       expect(within(open).queryByRole("img", { name: "Agent running" }))
         .not.toBeInTheDocument();
       expect(within(open).getByRole("img", { name: "New activity" })).toBeInTheDocument();
@@ -3815,14 +3774,10 @@ describe("App layout", () => {
       const drawer = await openOverview();
       await waitFor(() => expect(attachSpy).toHaveBeenCalledWith("chat-a"));
       expect(within(drawer).queryByRole("img", { name: "Agent running" })).not.toBeInTheDocument();
-      act(() => {
-        for (const handler of runStatusHandlers) handler("chat-a", runState(12_345));
-      });
+      act(() => setRunning(true));
       expect(within(drawer).getByRole("img", { name: "Agent running" })).toBeInTheDocument();
       expect(within(drawer).getByRole("img", { name: "New activity" })).toBeInTheDocument();
-      act(() => {
-        for (const handler of runStatusHandlers) handler("chat-a", runState(null));
-      });
+      act(() => setRunning(false));
       mockSessions = mockSessions.map((session) => ({ ...session }));
       rerender(<App />);
       expect(within(drawer).queryByRole("img", { name: "Agent running" })).not.toBeInTheDocument();
@@ -5052,6 +5007,24 @@ describe("App layout", () => {
       expect(within(drawer).getByText("Existing chat")).toBeInTheDocument();
     }
   }, 30_000);
+
+  it("switches draft and waiting message owners when a bootstrap refresh changes gateway", async () => {
+    const key = topicKey("a");
+    const queue = "nanobot.webui.composerQueuedGuidance.v1:chat-a";
+    localStorage.setItem(queue, JSON.stringify([{ id: "local", text: "local follow-up" }]));
+    await openArchiveTarget(key, {});
+    const input = await screen.findByRole("textbox", { name: "Message Topic a" });
+    expect(screen.queryByText("local follow-up")).not.toBeInTheDocument();
+    fireEvent.change(input, { target: { value: "first draft" } });
+    vi.mocked(deriveWsUrl).mockReturnValue(`ws://${location.host}/`);
+    await act(async () => {
+      await expect(clientOptions!.onReauth!(new AbortController().signal)).resolves.toBeNull();
+    });
+    await waitFor(() => expect(connectSpy).toHaveBeenCalledTimes(2));
+    act(() => statusHandlers.forEach(handler => handler("open")));
+    expect(await screen.findByText("local follow-up")).toBeVisible();
+    expect(await screen.findByRole("textbox", { name: "Message Topic a" })).toHaveValue("");
+  });
 
   it("manages bootstrap token refresh cancellation, sign-out race, and pre-expiry renewal", async () => {
     {

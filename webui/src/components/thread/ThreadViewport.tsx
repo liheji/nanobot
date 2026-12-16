@@ -70,8 +70,8 @@ interface ThreadViewportProps {
   conversationKey?: string | null;
   /** Override when message ownership changes after the selected conversation. */
   messagesKey?: string | null;
+  fromWelcome?: boolean;
   conversationReady?: boolean;
-  onVisibleMessagesChange?: (messages: UIMessage[]) => void;
   showScrollToBottomButton?: boolean;
   cliApps?: CliAppInfo[];
   mcpPresets?: McpPresetInfo[];
@@ -320,8 +320,8 @@ export const ThreadViewport = forwardRef<ThreadViewportHandle, ThreadViewportPro
   submittedPromptTurnId = null,
   conversationKey = null,
   messagesKey = conversationKey,
+  fromWelcome = false,
   conversationReady = true,
-  onVisibleMessagesChange,
   showScrollToBottomButton = true,
   cliApps = [],
   mcpPresets = [],
@@ -539,9 +539,6 @@ export const ThreadViewport = forwardRef<ThreadViewportHandle, ThreadViewportPro
     () => windowMessages(messages, visibleMessageCount),
     [messages, visibleMessageCount],
   );
-  useLayoutEffect(() => {
-    if (conversationReady) onVisibleMessagesChange?.(visibleMessages);
-  }, [conversationReady, onVisibleMessagesChange, visibleMessages]);
   const hiddenMessageCount = messages.length - visibleMessages.length;
   const historyUnknown = hasMoreBefore === null;
   const historyExhausted = hasMoreBefore === false && hiddenMessageCount === 0;
@@ -857,7 +854,10 @@ export const ThreadViewport = forwardRef<ThreadViewportHandle, ThreadViewportPro
 
   useLayoutEffect(() => {
     if (lastConversationKeyRef.current === conversationIdentity) return;
+    // Assigning the first prompt a chat ID is not a conversation switch.
+    const adoptingPrompt = fromWelcome && lastConversationKeyRef.current === null;
     lastConversationKeyRef.current = conversationIdentity;
+    if (adoptingPrompt) return;
     clearHistoryTouchTarget();
     historyTouchRef.current = null;
     historyInputRef.current = "other";
@@ -890,7 +890,7 @@ export const ThreadViewport = forwardRef<ThreadViewportHandle, ThreadViewportPro
         fill: "forwards",
       },
     );
-  }, [clearHistoryTouchTarget, conversationIdentity, hasMessages, resetHistoryHeader]);
+  }, [clearHistoryTouchTarget, conversationIdentity, fromWelcome, hasMessages, resetHistoryHeader]);
 
   useLayoutEffect(() => {
     latestPromptRef.current = null;
@@ -1450,7 +1450,7 @@ export const ThreadViewport = forwardRef<ThreadViewportHandle, ThreadViewportPro
                   historyComplete={historyExhausted && !historyWindow?.hasMoreAfter}
                   historyRows={historyRows}
                   searchHitId={navigation?.target?.search ? navigation.target.id : undefined}
-                  key={messagesKey}
+                  key={fromWelcome ? null : messagesKey}
                   messages={visibleMessages}
                   topInset
                   beforeUnit={retainedHistorySlotKey ? { key: retainedHistorySlotKey, content: (

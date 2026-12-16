@@ -165,6 +165,8 @@ interface ThreadComposerProps {
   targetPaneControl?: ReactNode;
   expandable?: boolean;
   compactWhenIdle?: boolean;
+  /** Force the narrow single-row thread layout inside narrow side sheets. */
+  narrow?: boolean;
   isStreaming?: boolean;
   activeTurnId?: string | null;
   completedTurnIds?: readonly string[];
@@ -189,9 +191,10 @@ interface ThreadComposerProps {
   onMentionSearch?: () => void;
   cliApps?: CliAppInfo[];
   mcpPresets?: McpPresetInfo[];
-  sessions?: ChatSummary[];
+  sessions?: readonly ChatSummary[];
   skills?: SkillSummary[];
   onStop?: () => void;
+  onCancelSend?: () => void;
   stopPending?: boolean;
   stopHint?: string;
   userShellEnabled?: boolean;
@@ -290,7 +293,7 @@ function mentionInsertion(draft: AnchoredDraft, name: string, start: number, end
   };
 }
 
-function sessionMentionOptions(sessions: ChatSummary[]): SessionMention[] {
+function sessionMentionOptions(sessions: readonly ChatSummary[]): SessionMention[] {
   return sessions.flatMap((session) => {
     if (!session.handle) return [];
     return [{
@@ -453,6 +456,7 @@ export const ThreadComposer = memo(function ThreadComposer({
   targetPaneControl,
   expandable = true,
   compactWhenIdle = false,
+  narrow = false,
   isStreaming = false,
   activeTurnId = null,
   completedTurnIds,
@@ -480,6 +484,7 @@ export const ThreadComposer = memo(function ThreadComposer({
   sessions = [],
   skills = [],
   onStop,
+  onCancelSend,
   stopPending = false,
   stopHint,
   userShellEnabled = true,
@@ -668,7 +673,8 @@ export const ThreadComposer = memo(function ThreadComposer({
   // Coarser than hasTouchPrimaryPointer on purpose: tablets with a physical
   // keyboard still get the newline-on-Enter behavior.
   const hasCoarsePointer = useMediaQuery("(pointer: coarse)");
-  const mobileWorkspaceControls = useMediaQuery("(max-width: 639px)");
+  const viewportMobileControls = useMediaQuery("(max-width: 639px)");
+  const mobileWorkspaceControls = narrow || viewportMobileControls;
   const isHero = variant === "hero";
   const mobileInlineThread = mobileWorkspaceControls && !isHero;
   const { readingTextSize, customReadingTextSize } = useLocalPreferences();
@@ -1832,7 +1838,7 @@ export const ThreadComposer = memo(function ThreadComposer({
   const attachButtonDisabled = interactionDisabled || full;
   const { recording, state: voiceState } = voiceRecorder;
   const isRecording = recording !== null;
-  const showVoiceButton = Boolean(onTranscribeAudio) && (
+  const showVoiceButton = !onCancelSend && Boolean(onTranscribeAudio) && (
     voiceState !== "idle"
     || (!hasComposerContent && images.length === 0 && !isStreaming && !modelNeedsSetup)
   );
@@ -1844,7 +1850,8 @@ export const ThreadComposer = memo(function ThreadComposer({
         : t("thread.composer.tools.voice");
   const voiceButtonTooltip = voiceState === "idle" ? t("thread.composer.voice.hint") : voiceButtonLabel;
   // Touch users need an explicit send action; keep Stop while sending is unavailable.
-  const showStopButton = isStreaming && !!onStop && !canSend;
+  const showStopButton = !!onCancelSend || (isStreaming && !!onStop && !canSend);
+  const stopDisabled = !onCancelSend && (interactionDisabled || stopPending);
   const actionState: ComposerActionState = showVoiceButton
     ? voiceState === "transcribing" ? "busy" : isRecording ? "recording" : "voice"
     : showStopButton ? stopPending ? "busy" : "stop" : canSend || !isStreaming ? "send" : "busy";
@@ -2076,7 +2083,7 @@ export const ThreadComposer = memo(function ThreadComposer({
             onEdit={() => editQueuedPrompt(queuedPrompt)}
           />
         ) : null}
-        {images.length > 0 ? (
+        {!onCancelSend && images.length > 0 ? (
           <div
             className="flex flex-wrap items-start gap-2 px-3 pt-3"
             aria-label={t("thread.composer.attachImage")}
@@ -2116,7 +2123,7 @@ export const ThreadComposer = memo(function ThreadComposer({
             </AnimatePresence>
           </div>
         ) : null}
-        <AnimatedPresencePanel open={Boolean(normalizedQuotedContext)}>
+        <AnimatedPresencePanel open={!onCancelSend && Boolean(normalizedQuotedContext)}>
           {normalizedQuotedContext ? (
             <ComposerQuotes value={quotedContext} onReveal={onRevealQuote} onChange={value => {
               onQuotedContextChange?.(value);
@@ -2136,7 +2143,7 @@ export const ThreadComposer = memo(function ThreadComposer({
               <span ref={placeholderMeasureRef} aria-hidden className="inline-block whitespace-pre text-composer [text-autospace:no-autospace]">{resolvedPlaceholder}</span>
             </span>
           ) : null}
-          {hasInlineDecorations ? (
+          {!onCancelSend && hasInlineDecorations ? (
             <ComposerInlineReferenceOverlay
               overlayRef={mentionOverlayRef}
               segments={inlineSegments}
@@ -2152,7 +2159,7 @@ export const ThreadComposer = memo(function ThreadComposer({
           <textarea
             id={textareaId}
             ref={textareaRef}
-            value={mentionInput.value}
+            value={onCancelSend ? "" : mentionInput.value}
             onFocus={() => {
               if (compactWhenIdle) setComposerFocused(true);
             }}
@@ -2308,12 +2315,12 @@ export const ThreadComposer = memo(function ThreadComposer({
                       type={showVoiceButton || showStopButton ? "button" : "submit"}
                       size="icon"
                       aria-busy={stopPending || undefined}
-                      disabled={showVoiceButton ? voiceRecorder.buttonDisabled : showStopButton ? interactionDisabled || stopPending : !canSend}
+                      disabled={showVoiceButton ? voiceRecorder.buttonDisabled : showStopButton ? stopDisabled : !canSend}
                       aria-label={
                         showVoiceButton
                           ? voiceButtonLabel
                           : showStopButton
-                            ? t("thread.composer.stop")
+                            ? t(onCancelSend ? "common.cancel" : "thread.composer.stop")
                             : isUserShell ? t("thread.composer.shell.run") : t("thread.composer.send")
                       }
                       aria-keyshortcuts={showVoiceButton ? shortcutAria : undefined}
@@ -2325,7 +2332,11 @@ export const ThreadComposer = memo(function ThreadComposer({
                         event.preventDefault();
                         event.stopPropagation();
                       }}
-                      onClick={showVoiceButton ? voiceRecorder.handleClick : showStopButton ? handleStop : undefined}
+                      onClick={onCancelSend ? event => {
+                        // Restoring the draft turns this same button back into a submit button.
+                        event.preventDefault();
+                        onCancelSend();
+                      } : showVoiceButton ? voiceRecorder.handleClick : showStopButton ? handleStop : undefined}
                       data-offline-degraded={connectionOffline && actionState === "send" ? "true" : undefined}
                       className={cn(
                         "composer-primary-action thread-composer-action thread-composer-round-action touch-target rounded-full bg-clip-padding",

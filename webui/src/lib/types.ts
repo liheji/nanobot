@@ -1,5 +1,11 @@
 import type { ContextCompaction, NotificationEvent, RecoveryState, RetryStatus as WireRetryStatus } from "../../../packages/client-events/notifications";
+import type { CodexFastMode, SessionHandle, SessionModelOptions, WorkspaceScopePayload } from "../../../packages/client-core/sessions";
+import type { SubagentTaskSnapshot } from "../../../packages/client-core/subagent-tasks";
 export type { RecoveryState } from "../../../packages/client-events/notifications";
+export type {
+  ChatSummary, CodexFastMode, SessionHandle, SessionModelOptions, WorkspaceAccessMode, WorkspaceScopePayload,
+} from "../../../packages/client-core/sessions";
+export type { SubagentTaskSnapshot };
 
 type Role = "user" | "assistant" | "tool" | "system";
 
@@ -47,6 +53,7 @@ export interface UIMediaAttachment {
   kind: UIMediaKind;
   url?: string;
   name?: string;
+  document?: string;
 }
 
 interface UIMessageSource { kind: "cron" | "local_trigger" | "trigger" | string; label?: string; }
@@ -67,34 +74,6 @@ interface TurnUsage {
 }
 
 export type RoundUsage = TurnUsage;
-
-export type SubagentTaskState = "queued" | "running" | "stopping" | "done" | "incomplete" | "error" | "cancelled" | "interrupted";
-
-export interface SubagentTaskSnapshot {
-  task_id: string;
-  revision?: number;
-  origin_message_id: string | null;
-  origin_turn_id: string | null;
-  created_at: number;
-  completed_at: number | null;
-  label: string;
-  task_description: string;
-  state: SubagentTaskState;
-  phase: string;
-  elapsed_seconds: number;
-  iteration: number;
-  tool_events: { name: string; status: string }[];
-  usage: Record<string, number | string | null> | null;
-  receipts: Record<string, "accepted" | "delivered" | "undelivered">;
-  result: string | null;
-  partial: boolean;
-  stop_reason: string | null;
-  error: string | null;
-}
-
-export interface SubagentTasksPayload {
-  tasks: SubagentTaskSnapshot[];
-}
 
 export interface ResponseSource {
   provider: string;
@@ -273,12 +252,6 @@ export interface SessionMention {
   /** Stable persisted-session identifier used by read_session. */
   session_key: string;
   title: string;
-}
-
-/** Stable public handle returned by the session-list endpoint. */
-export interface SessionHandle {
-  id: string;
-  name: string;
 }
 
 interface UISessionMessage {
@@ -460,13 +433,7 @@ interface AgentUIBlob {
   data?: unknown;
 }
 
-export interface GoalStateWsPayload {
-  active: boolean;
-  status?: "active" | "blocked";
-  ui_summary?: string;
-  objective?: string;
-  recap?: string;
-}
+export type GoalStateWsPayload = import("../../../packages/client-core/client-run-ledger").GoalState;
 
 export interface ToolProgressEvent {
   version?: number;
@@ -511,14 +478,6 @@ export interface UIFileEdit {
   turn_diff?: { added: number; deleted: number; diff?: UIFileDiff } | null;
 }
 
-export type CodexFastMode = boolean | "ultrafast";
-
-export interface SessionModelOptions {
-  /** Null explicitly inherits the preset/provider value. */
-  reasoning_effort: string | null;
-  codex_fast_mode: CodexFastMode | null;
-}
-
 export interface ModelOptionsCapability {
   reasoning_effort: { default: string | null; values: string[] };
   codex_fast_mode?: { default: CodexFastMode; ultrafast_supported?: boolean };
@@ -543,53 +502,18 @@ export interface ActiveDialogueIntent {
   pinned?: boolean;
 }
 
-export interface ChatSummary {
-  archived?: boolean;
-  kind?: "channel";
-  channelPlatformEnabled?: boolean;
-  /** Canonical persisted key for HTTP, routing, and caches. */
-  key: string;
-  channel: string;
-  /** WebSocket address: native chat ID or a server-issued opaque channel alias. */
-  chatId: string;
-  createdAt: string | null;
-  updatedAt: string | null;
-  /** Latest visible message or display thread activity; never a visit or metadata write. */
-  conversationActivityMs?: number | null;
-  title?: string;
-  preview: string;
-  /** Model preset persisted for this session; null means it still follows the global default. */
-  modelPreset?: string | null;
-  modelOptions?: SessionModelOptions;
-  /** Unix epoch seconds when this session currently has a turn in flight. */
-  runStartedAt?: number | null;
-  /** Durable recovery state that needs attention after an interrupted turn. */
-  recoveryState?: RecoveryState | null;
-  workspaceScope?: WorkspaceScopePayload | null;
-  /** Persisted sessions keep their project; only unpersisted drafts can change it. */
-  projectLocked?: boolean;
-  /** Stable, server-owned @handle for this session. */
-  handle?: SessionHandle | null;
+export interface SubagentTasksPayload {
+  tasks: SubagentTaskSnapshot[];
 }
 
-export type WorkspaceAccessMode = "restricted" | "full";
+export interface PromotedSubagentChat {
+  chat_id: string;
+  session_key: string;
+  parent_session_key: string;
+  task: SubagentTaskSnapshot;
+}
+
 export type WebuiDefaultAccessMode = "default" | "full";
-
-export interface WorkspaceScopePayload {
-  project_path: string;
-  project_name?: string;
-  access_mode: WorkspaceAccessMode;
-  restrict_to_workspace?: boolean;
-  sandbox_status?: {
-    restrict_to_workspace: boolean;
-    workspace_root: string;
-    level: string;
-    enforced: boolean;
-    provider: string;
-    provider_label: string;
-    summary: string;
-  };
-}
 
 export interface ProjectDirectory {
   name: string;
@@ -661,6 +585,7 @@ export interface SidebarStatePayload {
 
 export interface BootstrapResponse {
   terminal?: {
+    gatewayId?: string;
     webui?: { capabilities?: string[] };
   };
   token?: string;
@@ -1602,13 +1527,7 @@ export interface SlashCommand {
   acceptsArgs: boolean;
 }
 
-export type ConnectionStatus =
-  | "idle"
-  | "connecting"
-  | "open"
-  | "reconnecting"
-  | "closed"
-  | "error";
+export type { ConnectionStatus } from "../../../packages/client-core/gateway-connection";
 
 interface InboundTurnMetadata {
   turn_id?: string;
@@ -1618,7 +1537,6 @@ interface InboundTurnMetadata {
 
 export type InboundEvent =
   | { event: "history_invalidated"; chat_id: string }
-  | { event: "subagent_task"; chat_id: string; task: SubagentTaskSnapshot }
   | { event: "ready"; chat_id: string; client_id: string; upload?: unknown }
   | {
       event: "attached";
@@ -1799,25 +1717,7 @@ export type InboundEvent =
       event: "sidebar_state_updated";
       state: SidebarStatePayload;
     }
-  | { event: "transcription_result"; request_id: string; text: string }
-  | {
-      event: "transcription_error";
-      request_id?: string;
-      detail?: string;
-      provider?: string;
-    }
-  | {
-      event: "webui_response";
-      request_id: string;
-      ok: true;
-      result: unknown;
-    }
-  | {
-      event: "webui_response";
-      request_id: string;
-      ok: false;
-      error: { status: number; message: string };
-    }
+  | import("../../../packages/client-core/gateway-requests").GatewayReply
   | {
       event: "error";
       request_id?: string;
@@ -1939,22 +1839,13 @@ export type FilePreviewPayload = FilePreviewMetadata & (
 );
 
 export type Outbound =
-  | { type: "new_chat"; workspace_scope?: WorkspaceScopePayload; request_id?: string }
-  | { type: "new_temporary_chat"; request_id?: string }
-  | {
-      type: "webui_request";
-      request_id: string;
-      action: string;
-      payload: Record<string, unknown>;
-    }
-  | { type: "fork_chat"; source_chat_id: string; before_user_index: number; title?: string; request_id?: string }
+  | import("../../../packages/client-core/gateway-requests").GatewayRequest
   | { type: "attach"; chat_id: string; include_streams?: true }
   | { type: "set_sidebar_state"; state: SidebarStatePayload }
   | { type: "get_active_dialogues" }
   | ({ type: "update_active_dialogue"; key: string } & ActiveDialogueIntent)
   | { type: "discard_temporary_chat"; chat_id: string }
   | { type: "set_workspace_scope"; chat_id: string; workspace_scope: WorkspaceScopePayload }
-  | { type: "transcribe_audio"; request_id: string; data_url: string; duration_ms?: number }
   | {
       type: "message";
       chat_id: string;

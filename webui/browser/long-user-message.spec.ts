@@ -58,6 +58,10 @@ for (const theme of ["light", "dark"] as const) {
           maskImage: clipStyle.maskImage || clipStyle.webkitMaskImage,
           toggleBelowPill: toggleRect.top >= pillRect.bottom - 1,
           pullTabHeight: pullTabRect.height,
+          tabTop: pullTabRect.top,
+          tabBottom: pullTabRect.bottom,
+          tabFill: getComputedStyle(pullTabEl).backgroundColor,
+          sheetFill: getComputedStyle(sheet2El).backgroundColor,
           clearsMobileActions: mobileActionsEl
             ? toggleRect.bottom <= mobileActionsEl.getBoundingClientRect().top + 1
             : true,
@@ -74,6 +78,9 @@ for (const theme of ["light", "dark"] as const) {
       expect(collapsedMetrics.maskImage).toContain("linear-gradient");
       expect(collapsedMetrics.toggleBelowPill).toBe(true);
       expect(collapsedMetrics.pullTabHeight).toBeLessThanOrEqual(22);
+      expect(collapsedMetrics.tabTop).toBeLessThan(collapsedMetrics.sheet2Bottom);
+      expect(collapsedMetrics.tabBottom).toBeGreaterThan(collapsedMetrics.sheet2Bottom + 16);
+      expect(collapsedMetrics.tabFill).toBe(collapsedMetrics.sheetFill);
       expect(collapsedMetrics.clearsMobileActions).toBe(true);
       await expect(toggle.locator("svg")).toBeVisible();
 
@@ -83,13 +90,31 @@ for (const theme of ["light", "dark"] as const) {
           return longBubble.evaluate((el, baselineBottom) => {
             const sheet2El = el.querySelector<HTMLElement>(".user-message-stack-sheet-second")!;
             const labelWrap = el.querySelector<HTMLElement>(".user-message-pull-label-wrap")!;
+            const tab = el.querySelector<HTMLElement>("[data-user-message-pull-tab]")!;
+            const sheetBottom = sheet2El.getBoundingClientRect().bottom;
             return (
-              sheet2El.getBoundingClientRect().bottom > baselineBottom + 4
+              sheetBottom > baselineBottom + 4
+              && tab.getBoundingClientRect().top < sheetBottom
+              && getComputedStyle(tab).backgroundColor === getComputedStyle(sheet2El).backgroundColor
               && (Number.parseFloat(getComputedStyle(labelWrap).opacity) || 0) > 0.95
               && labelWrap.getBoundingClientRect().width > 20
             );
           }, collapsedMetrics.sheet2Bottom);
         }).toBe(true);
+
+        // Equal CSS fills can still paint differently if the tab covers the upper sheet's shadow.
+        const sheet = await stack.locator(".user-message-stack-sheet-second").screenshot({ scale: "css" });
+        const [paper, tab] = await page.evaluate(async (png) => {
+          const image = new Image();
+          image.src = `data:image/png;base64,${png}`;
+          await image.decode();
+          const ctx = document.createElement("canvas").getContext("2d")!;
+          ctx.canvas.width = image.width;
+          ctx.drawImage(image, 0, 0);
+          const pixel = (x: number) => Array.from(ctx.getImageData(x, image.height - 3, 1, 1).data);
+          return [pixel(image.width / 4), pixel(image.width / 2)];
+        }, sheet.toString("base64"));
+        expect(tab).toEqual(paper);
 
         const nextRowTop = await longBubble.evaluate((el) => {
           const nextRow = el.closest<HTMLElement>("[data-thread-display-unit]")?.nextElementSibling as HTMLElement | null;

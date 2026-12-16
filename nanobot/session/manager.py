@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import re
 import threading
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterator, Mapping
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -35,7 +35,6 @@ from nanobot.utils.helpers import (
     recent_message_start_index,
     strip_think,
 )
-from nanobot.utils.subagent_channel_display import scrub_subagent_announce_body
 
 if TYPE_CHECKING:
     from nanobot.session.state import SessionState
@@ -49,7 +48,7 @@ GENERATION_HISTORY_KEYS = frozenset({
     "pending_user_turn", "pending_user_followups", "runtime_checkpoint", EDIT_RECEIPT_KEY,
 })
 _FORK_IDENTITY_KEYS = {
-    PARENT_SESSION_KEY, SESSION_TYPE_KEY, "session_handle", "title", "_compaction_route",
+    PARENT_SESSION_KEY, SESSION_TYPE_KEY, "session_handle", "title", "_compaction_route", "subagent_task",
 }
 
 
@@ -61,12 +60,9 @@ def _text_preview(content: object) -> str:
 
 
 def message_preview_text(message: dict[str, Any]) -> str:
-    """Session list preview text; subagent inject blobs are shortened for display."""
+    """Session list preview text."""
     message = public_history_message(message)
-    content = cast(object, message.get("content"))
-    if message.get("injected_event") == "subagent_result" and isinstance(content, str):
-        content = scrub_subagent_announce_body(content)
-    return _text_preview(content)
+    return _text_preview(cast(object, message.get("content")))
 
 
 def metadata_title(metadata: object) -> str:
@@ -365,6 +361,9 @@ class Session:
                 if positions is not None:
                     positions.append(position)
             entry: dict[str, Any] = {"role": message["role"], "content": content}
+            if view == "model" and role == "user" and isinstance(content, list):
+                # Resolve sources only after the replay window has been selected.
+                entry["media"] = message.get("media")
             if include_runtime_context and "input_id" in message and not is_hidden_history_message(message):
                 entry["_meta"] = {"input_id": message["input_id"]}
             marker = message.get(HIDDEN_HISTORY_META)
@@ -415,7 +414,10 @@ class Session:
             for entry in out:
                 content = entry["content"]
                 if entry["role"] == "user" and isinstance(content, list):
-                    entry["content"] = replay_user_image_blocks(cast(list[object], content))
+                    media = entry.pop("media", None)
+                    entry["content"] = replay_user_image_blocks(
+                        cast(list[object], content), cast(list[str], media) if isinstance(media, list) else (),
+                    )
         return out
 
     def invalidate_model_context(self) -> None:
@@ -572,17 +574,13 @@ class SessionManager:
         """Read persisted child headers without transcripts, checkpoints, or pending inputs."""
         return self._store.list_child_session_metadata(parent_key)
 
-    def list_subagent_session_metadata(
-        self, parent_key: str, *, turn_ids: Sequence[str],
-    ) -> list[SessionMetadataPayload]:
-        """Read persisted subagent headers attributed to the requested parent turns."""
-        return self._store.list_subagent_session_metadata(parent_key, turn_ids=turn_ids)
-
-    def read_child_session_metadata(
-        self, parent_key: str, child_keys: Sequence[str],
-    ) -> list[SessionMetadataPayload]:
-        """Read named persisted child headers without transcripts or pending inputs."""
-        return self._store.read_child_session_metadata(parent_key, child_keys)
+    def is_private(self, key: str) -> bool:
+        """Return whether *key* is a persisted/cached non-public (background) session."""
+        meta = self.get_cached_metadata(key)
+        if meta is None:
+            payload = self.read_session_metadata(key)
+            meta = payload.get("metadata") if payload is not None else None
+        return isinstance(meta, dict) and not self.types.public_history(cast(dict[str, Any], meta))
 
     def save(self, session: Session) -> None:
         """Commit an offline administrative snapshot, rejecting obsolete history."""
@@ -629,7 +627,10 @@ class SessionManager:
                 if current in collected:
                     continue
                 collected.add(current)
-                pending.extend(self.child_session_keys(current))
+                for child_key in self.child_session_keys(current):
+                    child_meta = self._store.read_metadata(child_key)
+                    if child_meta is None or not self.types.public_history(child_meta["metadata"]):
+                        pending.append(child_key)
             deleted = False
             for current in collected:
                 deleted = self._store.delete(current) or deleted

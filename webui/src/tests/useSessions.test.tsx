@@ -2,11 +2,13 @@ import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import { ClientRunLedger } from "../../../packages/client-core/client-run-ledger";
 import { useNanobotStream } from "@/hooks/useNanobotStream";
 import { useSessions } from "@/hooks/useSessions";
 import * as api from "@/lib/api";
-import { webuiThreadCache } from "@/lib/webui-thread-cache";
-import { activateReloadCache, clearReloadCache, writeReloadCache } from "@/lib/reload-cache";
+import { createSessionCatalog } from "@/lib/session-catalog";
+import { WebuiThreadCache } from "@/lib/webui-thread-cache";
+import { ReloadCache, readReloadSessions } from "@/lib/reload-cache";
 import { ClientProvider } from "@/providers/ClientProvider";
 import { canonicalThreadPayload } from "./thread-test-payload";
 import type { WebuiThreadPersistedPayload } from "@/lib/types";
@@ -28,14 +30,17 @@ function useHistoryOnly(key: string | null) {
   return { messages, messagesKey, messagesReady, ...history, refresh: refreshHistory, loadOlder };
 }
 
-function fakeClient() {
+function fakeClient(reload?: ReloadCache) {
   const sessionUpdateHandlers = new Set<(chatId: string, scope?: string) => void>();
   const archiveHandlers = new Set<() => void>();
-  return {
+  const client = {
     status: "open" as const,
+    threadCache: new WebuiThreadCache(reload),
     defaultChatId: null as string | null,
-    setChannelSessions: vi.fn(),
+    requestMutation: vi.fn(),
     onStatus: () => () => {},
+    runStore: new ClientRunLedger(),
+    stops: { getSnapshot: () => false, subscribe: () => () => {} },
     onRunCompletion: () => () => {},
     onError: () => () => {},
     onChat: () => () => {},
@@ -60,6 +65,7 @@ function fakeClient() {
     close: vi.fn(),
     updateUrl: vi.fn(),
   };
+  return Object.assign(client, { sessionCatalog: createSessionCatalog(client, reload) });
 }
 
 function wrap(
@@ -85,10 +91,83 @@ describe("useSessions", () => {
     vi.mocked(api.listSessions).mockReset();
     vi.mocked(api.deleteSession).mockReset();
     vi.mocked(api.fetchWebuiThread).mockReset();
-    webuiThreadCache.clear();
+    sessionStorage.clear();
   }
 
   beforeEach(resetMocks);
+
+  it("shares reads and optimistic chats between observers of the same client", async () => {
+    const client = fakeClient();
+    vi.mocked(api.listSessions).mockResolvedValue([]);
+    client.newChat.mockResolvedValue("new");
+    const first = renderHook(() => useSessions(), { wrapper: wrap(client) });
+    const second = renderHook(() => useSessions(), { wrapper: wrap(client) });
+    await waitFor(() => expect(second.result.current.loading).toBe(false));
+    expect(api.listSessions).toHaveBeenCalledTimes(1);
+    await act(async () => { await first.result.current.createChat(null, null, "Shared draft"); });
+    expect(second.result.current.sessions[0]?.preview).toBe("Shared draft");
+    first.unmount();
+    await act(async () => { await second.result.current.refresh(); });
+    expect(second.result.current.sessions[0]?.key).toBe("websocket:new");
+    second.unmount();
+  });
+
+  it("switches clients without waiting for an outstanding read from the old host", async () => {
+    let finish!: (rows: []) => void;
+    const row = { key: "websocket:b", channel: "websocket", chatId: "b", preview: "Remote", createdAt: null, updatedAt: null };
+    vi.mocked(api.listSessions).mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }))
+      .mockResolvedValueOnce([row]);
+    const local = new ReloadCache("ws://localhost:8765/");
+    const remote = new ReloadCache("ws://remote/");
+    try {
+      let owner = fakeClient(local);
+      const { result, rerender } = renderHook(() => useSessions(), { wrapper: props => wrap(owner)(props) });
+      local.retire();
+      owner = fakeClient(remote);
+      rerender();
+      expect(api.listSessions).toHaveBeenCalledTimes(2);
+      await act(async () => finish([]));
+      expect(result.current.sessions).toEqual([row]);
+      expect(readReloadSessions(remote).map(session => session.key)).toEqual([row.key]);
+      expect(fakeClient(new ReloadCache(local.scope)).sessionCatalog.getSnapshot().sessions).toEqual([]);
+    } finally {
+      remote.retire(true);
+    }
+  });
+
+  it("keeps same-key history and conditional requests separate across two live hosts", async () => {
+    const a = fakeClient(new ReloadCache("ws://one/")), b = fakeClient(new ReloadCache("ws://two/"));
+    const body = (text: string) => canonicalThreadPayload({
+      schemaVersion: 3, revision: text,
+      messages: [{ id: text, role: "assistant", content: text, createdAt: 1 }],
+    });
+    let finish!: (value: ReturnType<typeof body>) => void;
+    vi.mocked(api.fetchWebuiThread).mockResolvedValueOnce(body("alpha"))
+      .mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const useHistory = () => useHistoryOnly("websocket:same");
+    const first = renderHook(useHistory, { wrapper: wrap(a) });
+    await waitFor(() => expect(first.result.current.messages[0]?.content).toBe("alpha"));
+    const second = renderHook(useHistory, { wrapper: wrap(b) });
+    expect(second.result.current.messages).toHaveLength(0);
+    expect(vi.mocked(api.fetchWebuiThread).mock.calls[1][2]).not.toMatchObject({ revision: "alpha" });
+    await act(async () => finish(body("beta")));
+    expect(second.result.current.messages[0]?.content).toBe("beta");
+    expect(first.result.current.messages[0]?.content).toBe("alpha");
+  });
+
+  it("does not restore a deleted chat from a list already in flight", async () => {
+    const row = { key: "websocket:a", channel: "websocket", chatId: "a", preview: "Alpha", createdAt: null, updatedAt: null };
+    let finish!: (rows: typeof row[]) => void;
+    vi.mocked(api.listSessions).mockResolvedValueOnce([row])
+      .mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    vi.mocked(api.deleteSession).mockResolvedValue({ deleted: true });
+    const { result } = renderHook(() => useSessions(), { wrapper: wrap(fakeClient()) });
+    await waitFor(() => expect(result.current.sessions).toEqual([row]));
+    act(() => { void result.current.refresh(); });
+    await act(async () => { await result.current.deleteChat(row.key); });
+    await act(async () => finish([row]));
+    expect(result.current.sessions).toEqual([]);
+  });
 
   it("loads, revalidates cached lists, locks persisted drafts, and coalesces update bursts", async () => {
     // 1. Distinguishes initial loading from revalidating a successfully loaded empty list
@@ -111,14 +190,14 @@ describe("useSessions", () => {
 
     // 2. Shows tab-cached sessions while revalidating and removes server-deleted rows
     {
-      activateReloadCache("ws://localhost:8765/");
-      writeReloadCache("activeSessions", [{
+      const cache = new ReloadCache("ws://localhost:8765/");
+      cache.write("activeSessions", [{
         key: "websocket:cached", channel: "websocket", chatId: "cached", preview: "Saved answer",
         createdAt: null, updatedAt: null,
       }]);
       let finish!: (rows: Awaited<ReturnType<typeof api.listSessions>>) => void;
       vi.mocked(api.listSessions).mockImplementation(() => new Promise((resolve) => { finish = resolve; }));
-      const { result, unmount } = renderHook(() => useSessions(), { wrapper: wrap(fakeClient()) });
+      const { result, unmount } = renderHook(() => useSessions(), { wrapper: wrap(fakeClient(cache)) });
       try {
         expect(result.current.sessions[0]?.key).toBe("websocket:cached");
         expect(result.current.loading).toBe(true);
@@ -128,7 +207,7 @@ describe("useSessions", () => {
         expect(result.current.loading).toBe(false);
       } finally {
         unmount();
-        clearReloadCache();
+        cache.retire(true);
       }
       resetMocks();
     }
@@ -694,12 +773,13 @@ describe("useSessions", () => {
       });
       vi.mocked(api.fetchWebuiThread).mockResolvedValueOnce(cached);
 
-      const first = renderHook(() => useHistoryOnly("websocket:cached"), { wrapper: wrap(fakeClient()) });
+      const wrapper = wrap(fakeClient());
+      const first = renderHook(() => useHistoryOnly("websocket:cached"), { wrapper });
       await waitFor(() => expect(first.result.current.loading).toBe(false));
       first.unmount();
 
       vi.mocked(api.fetchWebuiThread).mockImplementationOnce(() => new Promise(() => {}));
-      const second = renderHook(() => useHistoryOnly("websocket:cached"), { wrapper: wrap(fakeClient()) });
+      const second = renderHook(() => useHistoryOnly("websocket:cached"), { wrapper });
 
       expect(second.result.current.loading).toBe(false);
       expect(second.result.current.messages[0]?.content).toBe("cached answer");
@@ -748,8 +828,9 @@ describe("useSessions", () => {
         const options = typeof optionsOrBase === "string" ? undefined : optionsOrBase;
         requests.push({ resolve, signal: options?.signal });
       }));
-      const first = renderHook(() => useHistoryOnly("websocket:shared-reconnect"), { wrapper: wrap(fakeClient()) });
-      const second = renderHook(() => useHistoryOnly("websocket:shared-reconnect"), { wrapper: wrap(fakeClient()) });
+      const client = fakeClient();
+      const first = renderHook(() => useHistoryOnly("websocket:shared-reconnect"), { wrapper: wrap(client) });
+      const second = renderHook(() => useHistoryOnly("websocket:shared-reconnect"), { wrapper: wrap(client) });
       const completed = canonicalThreadPayload({
         schemaVersion: 3, revision: "completed-response", has_pending_tool_calls: false,
         completed_turn_ids: ["completed-turn"],
@@ -758,7 +839,7 @@ describe("useSessions", () => {
           turnId: "completed-turn", createdAt: 1,
         }],
       })!;
-      act(() => webuiThreadCache.set("websocket:shared-reconnect", completed));
+      act(() => client.threadCache.set("websocket:shared-reconnect", completed));
       expect(first.result.current.messages[0]?.content).toBe("published complete answer");
       expect(second.result.current.messages[0]?.content).toBe("published complete answer");
       expect(requests.every((request) => request.signal?.aborted)).toBe(true);
@@ -777,7 +858,7 @@ describe("useSessions", () => {
       expect(second.result.current.messages[0]?.content).toBe("published complete answer");
       expect(first.result.current.hasPendingToolCalls).toBe(false);
       expect(second.result.current.hasPendingToolCalls).toBe(false);
-      expect(webuiThreadCache.get("websocket:shared-reconnect")).toBe(completed);
+      expect(client.threadCache.get("websocket:shared-reconnect")).toBe(completed);
       first.unmount();
       second.unmount();
       resetMocks();
@@ -794,11 +875,12 @@ describe("useSessions", () => {
         .mockResolvedValueOnce(loaded)
         .mockImplementationOnce(() => new Promise(() => {}));
 
-      const { result, unmount } = renderHook(() => useHistoryOnly("websocket:evicted"), { wrapper: wrap(fakeClient()) });
+      const client = fakeClient();
+      const { result, unmount } = renderHook(() => useHistoryOnly("websocket:evicted"), { wrapper: wrap(client) });
       await waitFor(() => expect(result.current.loading).toBe(false));
       expect(result.current.messages[0]?.content).toBe("still visible");
 
-      webuiThreadCache.delete("websocket:evicted");
+      client.threadCache.delete("websocket:evicted");
       act(() => result.current.refresh());
       await waitFor(() => expect(api.fetchWebuiThread).toHaveBeenCalledTimes(2));
 
@@ -1006,7 +1088,7 @@ describe("useSessions", () => {
       expect(api.fetchWebuiThread).toHaveBeenCalledTimes(2);
       expect(result.current.messages.map((message) => message.id)).toEqual(["current-host-answer"]);
       expect(result.current.error).toBeNull();
-      expect(webuiThreadCache.get("websocket:host-switch")).toBe(currentBody);
+      expect(client.threadCache.get("websocket:host-switch")).toBe(currentBody);
       resetMocks();
     }
 

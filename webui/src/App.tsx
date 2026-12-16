@@ -6,6 +6,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 import { ArrowRight, CircleHelp, Eye, EyeOff } from "@/icons";
 import { LoadingRing } from "@/components/ui/loading-ring";
@@ -22,7 +23,8 @@ import { isChannelChatAlias } from "@/lib/session-identity";
 import { invalidateToolsCatalog } from "@/lib/tools-catalog-cache";
 import type { SettingsSectionKey } from "@/components/settings/SettingsView";
 import { StartupShell } from "@/components/StartupShell";
-import { ComposerDraftStore } from "@/lib/composer-draft";
+import type { ComposerDraftStore } from "@/lib/composer-draft";
+import { QueuedGuidanceContext } from "@/lib/queued-guidance-presence";
 import { LazyThreadShell as ThreadShell, preloadThreadShell } from "@/components/thread/lazy-thread-shell";
 import { ThreadVisibilityContext } from "@/hooks/useThreadVisibility";
 import { type SettingsExitGuard, type SettingsFocusTarget } from "@/components/settings/contracts";
@@ -40,6 +42,7 @@ import {
   type ShellView,
 } from "@/shell-route";
 import { PaneWorkbench } from "@/components/workbench/PaneWorkbench";
+import type { SubagentHandoffMessage } from "@/components/thread/SubagentTasks";
 import { transitionSession, type ShellTransitionKind } from "@/components/thread/session-transition";
 import {
   MAX_WORKBENCH_PANES,
@@ -83,7 +86,6 @@ import { deriveTitle, displayTitle } from "@/lib/format";
 import { BrowserNotifications, useBrowserNotificationLifecycle } from "@/components/BrowserNotifications";
 import { switchModelPreset } from "@/lib/switch-model-preset";
 import { ThreadMessageCache } from "@/lib/thread-message-cache";
-import { webuiThreadCache } from "@/lib/webui-thread-cache";
 import { FilePreviewStore } from "@/hooks/useFilePreviewState";
 import { ClientProvider, useClient } from "@/providers/ClientProvider";
 import { BackgroundProvider } from "@/providers/BackgroundProvider";
@@ -409,6 +411,7 @@ export default function App() {
 
   return (
     <ClientProvider
+      key={state.generation}
       client={state.client}
       token={state.token}
       modelName={state.modelName}
@@ -417,22 +420,27 @@ export default function App() {
       allowUpdateFlow={state.runtimeSurface !== "native"}
     >
       <BrowserNotifications client={state.client} />
-      <BackgroundProvider><RemoteInstances><ToastProvider><AutomationDeletionProvider><Shell
-        runtimeSurface={state.runtimeSurface}
-        onModelNameChange={changeModelName}
-        onLogout={logout}
-        onNativeEngineRestart={restartEngine}
-      /></AutomationDeletionProvider></ToastProvider></RemoteInstances></BackgroundProvider>
+      <QueuedGuidanceContext.Provider value={state.queue}>
+        <BackgroundProvider><RemoteInstances><ToastProvider><AutomationDeletionProvider><Shell
+          runtimeSurface={state.runtimeSurface}
+          draftStore={state.draftStore}
+          onModelNameChange={changeModelName}
+          onLogout={logout}
+          onNativeEngineRestart={restartEngine}
+        /></AutomationDeletionProvider></ToastProvider></RemoteInstances></BackgroundProvider>
+      </QueuedGuidanceContext.Provider>
     </ClientProvider>
   );
 }
 
 function Shell({
+  draftStore,
   runtimeSurface,
   onModelNameChange,
   onLogout,
   onNativeEngineRestart,
 }: {
+  draftStore: ComposerDraftStore;
   runtimeSurface: RuntimeSurface;
   onModelNameChange: (modelName: string | null) => void;
   onLogout: () => void;
@@ -560,7 +568,8 @@ function Shell({
   const restartSawDisconnectRef = useRef(false);
   const restartStartedAtRef = useRef(0);
   const [isRestarting, setIsRestarting] = useState(false);
-  const [runningChatIds, setRunningChatIds] = useState<Set<string>>(() => new Set());
+  const { runStore } = client;
+  const runningChatIdList = useSyncExternalStore(runStore.subscribeActive, runStore.getActiveSnapshot);
   const [updatedChatIds, setUpdatedChatIds] = useState<Set<string>>(readSessionUpdateChatIds);
   const [workspaces, setWorkspaces] = useState<WorkspacesPayload | null>(null);
   const { skills, loading: skillsLoading, error: skillsError } = useSkills(getToken);
@@ -607,7 +616,6 @@ function Shell({
       ? Object.fromEntries(Object.entries(current).map(([id, edit]) => [id, edit.pending ? { error: t("connection.closed") } : edit]))
       : current);
   }), [client, t]);
-  const runningChatIdsRef = useRef<Set<string>>(new Set());
   const visibleChatIdsRef = useRef<ReadonlySet<string>>(new Set());
   const pendingCreatedSessionKeyRef = useRef<string | null>(null);
   const temporarySessionsRef = useRef<Record<string, ChatSummary>>({});
@@ -635,7 +643,6 @@ function Shell({
   // Pane shells can unmount during navigation. Keep replay state for this app
   // session, pinning temporary chats because they cannot reload disk history.
   const retainedTemporaryChatIdsRef = useRef(new Set<string>());
-  const [draftStore] = useState(() => new ComposerDraftStore());
   const [filePreviewStore] = useState(() => new FilePreviewStore());
   const [threadMessageCache] = useState(() => new ThreadMessageCache(
     (key) => retainedTemporaryChatIdsRef.current.has(key),
@@ -837,7 +844,7 @@ function Shell({
     if (!activeTabKey || !activeKey || !activeTabState?.paneKeys.includes(activeKey)) return;
     lastActivePaneByTabRef.current.set(activeTabKey, activeKey);
   }, [activeKey, activeTabKey, activeTabState]);
-  const runningChatIdList = useMemo(() => Array.from(runningChatIds), [runningChatIds]);
+  const runningChatIds = useMemo(() => new Set(runningChatIdList), [runningChatIdList]);
   const updatedChatIdList = useMemo(() => Array.from(updatedChatIds), [updatedChatIds]);
   const recoveryChatIdList = useMemo(
     () => sessions
@@ -994,7 +1001,7 @@ function Shell({
         const key = client.sessionKeyForChat(chatId);
         if (key) {
           threadMessageCache.delete(key);
-          if (scope === "thread") webuiThreadCache.delete(key);
+          if (scope === "thread") client.threadCache.delete(key);
         }
       }
       if (scope === "thread" || scope === "history_invalidated") recordThreadUpdate(chatId);
@@ -1080,12 +1087,14 @@ function Shell({
     workspaceScope?: WorkspaceScopePayload | null,
     initialMessage?: string,
     modelPreset?: string | null,
+    onAssigned?: (chatId: string) => void,
   ) => {
     const visit = ++creationNavigation.current;
     try {
       const scope = workspaceScope ?? activeWorkspaceScope;
       const chatId = await createChat(scope, modelPreset, initialMessage);
       if (visit !== creationNavigation.current) return null;
+      onAssigned?.(chatId);
       const key = `websocket:${chatId}`;
       pendingCreatedSessionKeyRef.current = key;
       navigate({
@@ -1141,6 +1150,7 @@ function Shell({
       workspaceScope?: WorkspaceScopePayload | null,
       initialMessage?: string,
       modelPreset?: string | null,
+      onAssigned?: (chatId: string) => void,
     ) => {
       const visit = ++creationNavigation.current;
       const chatId = await client.newTemporaryChat();
@@ -1152,6 +1162,7 @@ function Shell({
         client.discardTemporaryChat(chatId);
         return null;
       }
+      onAssigned?.(chatId);
       const session = createTemporaryChatSession(chatId);
       const restrictedScope = workspaceScope
         ? normalizeWorkspaceScope(scopeWithAccessMode(workspaceScope, "restricted"))
@@ -1692,30 +1703,19 @@ function Shell({
   }, [client, onModelNameChange]);
 
   useEffect(() => {
-    return client.onRunStatus((chatId, state) => {
-      if (state.active) {
-        if (runningChatIdsRef.current.has(chatId)) return;
-        const nextRunning = new Set(runningChatIdsRef.current);
-        nextRunning.add(chatId);
-        runningChatIdsRef.current = nextRunning;
-        setRunningChatIds(nextRunning);
-        setUpdatedChatIds((current) => {
-          if (!current.has(chatId)) return current;
-          const next = new Set(current);
-          next.delete(chatId);
-          return next;
-        });
-        return;
-      }
-
-      if (!runningChatIdsRef.current.has(chatId)) return;
-      const nextRunning = new Set(runningChatIdsRef.current);
-      nextRunning.delete(chatId);
-      runningChatIdsRef.current = nextRunning;
-      setRunningChatIds(nextRunning);
-      recordThreadUpdate(chatId);
+    // A run can start and finish between paints. Track unread edges, not renders.
+    const clearUpdate = (chatId: string) => setUpdatedChatIds((current) => {
+      if (!current.has(chatId)) return current;
+      const next = new Set(current);
+      next.delete(chatId);
+      return next;
     });
-  }, [client, recordThreadUpdate]);
+    runStore.getActiveSnapshot().forEach(clearUpdate);
+    return runStore.subscribeActive((chatId, active) => {
+      if (active) clearUpdate(chatId);
+      else recordThreadUpdate(chatId);
+    });
+  }, [runStore, recordThreadUpdate]);
 
   useEffect(() => {
     let wasOpen = client.status === "open";
@@ -1959,6 +1959,40 @@ function Shell({
   const onActivateWorkbenchPane = useCallback((paneKey: string) => {
     onSelectChat(paneKey);
   }, [onSelectChat]);
+
+  const onOpenSubagentChat = useCallback(async (
+    sessionKey: string,
+    initialMessage?: SubagentHandoffMessage,
+    beforeNavigate?: () => void,
+  ) => {
+    pendingCreatedSessionKeyRef.current = sessionKey;
+    const chatId = sessionKey.startsWith("websocket:")
+      ? sessionKey.slice("websocket:".length)
+      : null;
+    try {
+      await refresh();
+    } catch {
+      // Proceed even if catalog refresh fails transiently; deep-link hydration will still load.
+    }
+    const route: ShellRoute = {
+      view: "chat",
+      activeKey: sessionKey,
+      settingsSection: "overview",
+    };
+    transitionSession(() => {
+      beforeNavigate?.();
+      if (chatId && initialMessage) {
+        setPendingAutomationMessage({
+          id: `subagent-handoff:${chatId}:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`,
+          chatId,
+          content: initialMessage.content,
+          images: initialMessage.images,
+          options: initialMessage.options,
+        });
+      }
+      commitNavigation(route, { viewed: true, focusComposer: true });
+    }, true, "promote-subagent");
+  }, [commitNavigation, refresh]);
 
   const onSelectSidebarTab = useCallback((tabKey: string) => {
     const tab = workbenchTab(workbenchState, tabKey);
@@ -2378,6 +2412,8 @@ function Shell({
                               onOpenModelSettings={onOpenModelSettings}
                               onInspectImagePreset={onInspectImagePreset}
                               onOpenSandboxSettings={onOpenSandboxSettings}
+                              onOpenSubagentChat={temporaryChatActive ? undefined : onOpenSubagentChat}
+                              onSelectSession={onSelectChat}
                               skills={skills}
                             />
                           );
@@ -2446,6 +2482,8 @@ function Shell({
                             onOpenModelSettings={onOpenModelSettings}
                             onInspectImagePreset={onInspectImagePreset}
                             onOpenSandboxSettings={onOpenSandboxSettings}
+                            onOpenSubagentChat={onOpenSubagentChat}
+                            onSelectSession={onSelectChat}
                             skills={skills}
                           />
                         );
